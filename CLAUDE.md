@@ -48,7 +48,7 @@ The API refuses to start without `PURESTAT__JWT__SECRET`, with a `change-me…` 
 
 ## Deployment
 
-Deployment configuration lives in the private sibling repo `gjovanov/purestat-deploy`: Kustomize manifests under `k8s/base/` + `k8s/overlays/prod/`. One pod on `k8s-worker-2`, NodePort 30050 (HTTP → Caddy → api:3000 + tracker:3001 + the UI's static files).
+Deployment configuration lives in the private sibling repo `roomler/purestat-deploy`: Kustomize manifests under `k8s/base/` + `k8s/overlays/prod/`. One pod on `k8s-worker-2`, NodePort 30050 (HTTP → Caddy → api:3000 + tracker:3001 + the UI's static files).
 
 Two custom images:
 - `purestat-backend` runs the api, the tracker and the geoip cronjob.

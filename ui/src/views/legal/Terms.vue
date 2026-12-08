@@ -154,7 +154,7 @@
         Purestat is open source software released under the
         <a href="https://opensource.org/licenses/MIT" target="_blank" class="text-primary">MIT License</a>.
         The source code is available at
-        <a href="https://github.com/gjovanov/purestat" target="_blank" class="text-primary">github.com/gjovanov/purestat</a>.
+        <a href="https://github.com/roomler/purestat" target="_blank" class="text-primary">github.com/roomler/purestat</a>.
         You are free to self-host Purestat under the terms of the MIT License.
       </p>
     </section>

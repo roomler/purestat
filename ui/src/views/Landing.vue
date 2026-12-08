@@ -16,7 +16,7 @@
         <v-btn color="primary" size="large" to="/register">
           Get Started Free
         </v-btn>
-        <v-btn variant="outlined" size="large" href="https://github.com/gjovanov/purestat" target="_blank">
+        <v-btn variant="outlined" size="large" href="https://github.com/roomler/purestat" target="_blank">
           <v-icon start>mdi-github</v-icon>
           View on GitHub
         </v-btn>

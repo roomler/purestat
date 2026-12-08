@@ -20,6 +20,8 @@
 
 > **Intro Video**: See the full product walkthrough in [`purestat-intro.mp4`](purestat-intro.mp4) — registration, org setup, site tracking, dashboard, goals, team invites, and billing in under 2 minutes.
 
+> **Moved.** Until 2026-12-08 this repository was `github.com/gjovanov/purestat`. It is now `github.com/roomler/purestat`. Old links, clones and API paths redirect; new ones should name `roomler/purestat`.
+
 ---
 
 **Purestat** is a privacy-first, cookie-free web analytics platform that gives you accurate website insights without compromising your visitors' privacy. Built with Rust for performance and reliability, it serves as a self-hostable alternative to Plausible and Fathom.
