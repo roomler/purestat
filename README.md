@@ -30,7 +30,7 @@
 
 | Feature | Description |
 |---------|-------------|
-| Privacy-first | Cookie-free tracking via daily-rotating SHA-256 visitor hashes |
+| Privacy-first | Cookie-free tracking via HMAC-SHA256 visitor hashes, keyed with a random salt that rotates daily |
 | Lightweight tracker | Under 2 KB gzipped, SPA-aware; outbound links and file downloads on request |
 | Real-time dashboard | Live visitor count and activity stream |
 | Goals & conversions | Per goal: converting visitors and conversion rate, overall and per campaign |
@@ -72,15 +72,15 @@ graph TB
     subgraph "Rust Backend"
         API[API Server<br/>Axum 0.8]
         Tracker[Tracker Server<br/>Axum 0.8]
-        Services[Services Layer]
-        DB[DB Layer / DAOs]
+        Services[Services Layer<br/>DAOs, analytics, auth]
+        DB[DB Layer<br/>models, connections]
         Config[Config Crate]
     end
 
     subgraph Databases
         MongoDB[(MongoDB 7<br/>Users, Orgs, Sites)]
         ClickHouse[(ClickHouse 24<br/>Events, Sessions)]
-        Redis[(Redis 7<br/>Cache, Sessions)]
+        Redis[(Redis 7<br/>Salts, Sessions, Rate limits)]
     end
 
     subgraph External
@@ -89,7 +89,7 @@ graph TB
     end
 
     Browser -->|SPA| API
-    TrackerJS -->|POST /api/event| Tracker
+    TrackerJS -->|POST /api/event| API
     API --> Services
     Tracker --> Services
     Services --> DB
@@ -113,7 +113,7 @@ graph TB
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/purestat/purestat.git
+git clone https://github.com/roomler/purestat.git
 cd purestat
 ```
 
@@ -132,7 +132,7 @@ The API refuses to start without a JWT secret of its own, so create `.env` with 
 ```bash
 cp .env.example .env
 echo "PURESTAT__JWT__SECRET=$(openssl rand -hex 32)" >> .env
-cargo run
+cargo run -p purestat-api
 ```
 
 ### 4. Run the frontend

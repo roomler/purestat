@@ -14,12 +14,12 @@ api  /  tracker  /  tests
        config
 ```
 
-- **config** -- Loads and validates configuration from files and environment variables (`PURESTAT__SECTION__KEY` format).
-- **db** -- Database access layer (DAOs) for MongoDB, ClickHouse, and Redis. Defines all collection schemas, queries, and migrations.
-- **services** -- Business logic layer. Orchestrates DAOs, enforces authorization, and implements domain rules.
-- **api** -- HTTP server (Axum 0.8) exposing the authenticated REST API for the frontend SPA.
-- **tracker** -- Lightweight HTTP server (Axum 0.8) dedicated to event ingestion from the JS tracker.
-- **tests** -- Integration test crate that depends on all other crates and exercises full request flows.
+- **config** -- Loads configuration from environment variables only (`PURESTAT__SECTION__KEY` format), with a default for most settings; the binaries read a `.env` file into the environment first. It also checks the JWT secret (`JwtSettings::secret_problem`).
+- **db** -- MongoDB models, ClickHouse row types (`clickhouse/schemas`), the MongoDB and ClickHouse connections, and the MongoDB indexes (`ensure_indexes`). It holds no DAO and no query. The ClickHouse tables are created by `scripts/clickhouse-init.sql`.
+- **services** -- The DAOs (`dao/`, each on the generic `BaseDao`), auth (JWT and argon2), analytics (the visitor hash, ingest, sessions, queries, realtime, journeys, funnels, the purge of a deleted site), OAuth, Stripe, email and CSV export.
+- **api** -- HTTP server (Axum 0.8) exposing the REST API for the frontend SPA, the event ingest endpoint and the API-key endpoint. Its handlers check authorization and call the DAOs and services.
+- **tracker** -- A second, smaller HTTP server (Axum 0.8) that answers `POST /api/event` and `GET /health` (see [Separate Tracker Server](#separate-tracker-server)).
+- **tests** -- Integration test crate. It depends on `api`, `services`, `db` and `config`, and runs against real MongoDB, ClickHouse and Redis.
 
 ## Crate Dependency Graph
 
@@ -36,11 +36,12 @@ graph TD
     services --> db
     services --> config
     api --> services
+    api --> db
     api --> config
     tracker --> services
+    tracker --> db
     tracker --> config
     tests --> api
-    tests --> tracker
     tests --> services
     tests --> db
     tests --> config
@@ -48,28 +49,25 @@ graph TD
 
 ## Request Flow
 
-Every HTTP request follows the same layered path through the system.
+Every request to the API follows the same path through the system.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant M as Middleware
     participant R as Route Handler
-    participant S as Service
-    participant D as DAO / ClickHouse
+    participant D as DAO / Service
     participant DB as Database
 
     C->>M: HTTP Request
-    M->>M: CORS, Auth (JWT), Rate Limit
-    M->>R: Authenticated request
-    R->>R: Parse & validate input
-    R->>S: Call service method
-    S->>S: Authorization check
-    S->>D: Data access
+    M->>M: CORS, Trace, Rate Limit
+    M->>R: Request
+    R->>R: Extractors: AuthUser (JWT) or ApiKeyAuth, path, query, JSON body
+    R->>R: Authorization check (ensure_member, ensure_admin, ensure_site_in_org)
+    R->>D: Call DAO or service method
     D->>DB: Query (Mongo/ClickHouse/Redis)
     DB-->>D: Result
-    D-->>S: Domain model
-    S-->>R: Service result
+    D-->>R: Model or result
     R-->>C: JSON response
 ```
 
@@ -77,101 +75,114 @@ sequenceDiagram
 
 Requests pass through the following Axum middleware layers (in order):
 
-1. **CORS** -- Configurable allowed origins for the SPA and tracker.
-2. **Request logging** -- Structured tracing with request ID propagation.
-3. **Authentication** -- Extracts JWT from the `token` httpOnly cookie or `Authorization: Bearer` header. Populates the request extensions with the authenticated user.
-4. **Rate limiting** -- Per-IP rate limits via Redis, with separate limits for the tracker endpoint.
+1. **CORS** -- `CorsLayer` allowing any origin, method and header.
+2. **Request logging** -- tower-http's `TraceLayer`.
+3. **Rate limiting** -- `rate_limit::limit`: a 60-second sliding window per client address in Redis, in four groups (auth, api, tracker for `POST /api/event`, stats), described in [the API reference](api.md#rate-limiting).
+
+Authentication is not a middleware. The `AuthUser` extractor (`extractors/auth.rs`) reads the JWT from the `Authorization: Bearer` header, and else from the `access_token` cookie; `ApiKeyAuth` (`extractors/api_key.rs`) reads the `X-API-Key` header of `/api/v1/query`.
 
 ### Route Handlers
 
-Route handlers are thin. They:
+Route handlers:
 
 1. Deserialize and validate the request (path params, query params, JSON body).
-2. Extract the authenticated user from request extensions.
-3. Delegate to the appropriate service method.
-4. Map the service result to an HTTP response.
+2. Take the authenticated user from the `AuthUser` extractor.
+3. Check authorization with the helpers of `routes/org.rs`: `ensure_member`, `ensure_admin`, and `ensure_site_in_org`, which finds a site only within the org of the path.
+4. Call the DAOs and services held in `AppState`.
+5. Map the result to an HTTP response.
 
 ## AppState
 
-The `AppState` struct is the shared application state injected into every handler via Axum's `State` extractor.
+The `AppState` struct (`crates/api/src/state.rs`) is the shared application state injected into every handler via Axum's `State` extractor. In outline:
 
 ```rust
+#[derive(Clone)]
 pub struct AppState {
-    pub config: Arc<AppConfig>,
-    pub mongo: Arc<MongoClient>,
-    pub clickhouse: Arc<ClickHouseClient>,
-    pub redis: Arc<RedisClient>,
-    pub stripe: Arc<StripeClient>,
-    // Service instances
-    pub auth_service: Arc<AuthService>,
-    pub org_service: Arc<OrgService>,
-    pub site_service: Arc<SiteService>,
-    pub event_service: Arc<EventService>,
-    pub stats_service: Arc<StatsService>,
-    pub billing_service: Arc<BillingService>,
-    // ...
+    pub db: Database,                       // MongoDB
+    pub settings: Settings,
+    pub auth: Arc<AuthService>,
+    // One DAO per collection
+    pub users: Arc<UserDao>,
+    pub orgs: Arc<OrgDao>,
+    pub sites: Arc<SiteDao>,
+    // ... org_members, goals, funnels, invites, api_keys, activation_codes
+    pub email: Option<Arc<EmailService>>,   // None without a SendGrid key
+    // Analytics, on ClickHouse
+    pub ingest: Arc<IngestService>,
+    pub query: Arc<QueryService>,
+    // ... purge, realtime, export, session
+    pub privacy: Arc<PrivacyEngine>,        // the daily salt, in Redis
+    pub stripe: Arc<StripeService>,
+    pub geo: Arc<GeoService>,
+    pub redis: redis::aio::ConnectionManager,
+    pub oauth: Arc<OAuthClient>,
 }
 ```
 
-All fields are wrapped in `Arc` for cheap cloning across async tasks. The state is constructed once at startup and passed to the Axum router.
+The DAOs and services are wrapped in `Arc` for cheap cloning across async tasks. `AppState::new` builds the state once at startup, starts the ingest flush timer and the session sweeper, and `build_router` passes it to the Axum router.
 
 ## Error Handling
 
-Errors propagate through a unified `AppError` type that implements Axum's `IntoResponse`.
+Errors propagate through a unified `ApiError` type (`crates/api/src/error.rs`) that implements Axum's `IntoResponse`.
 
 ```mermaid
 graph LR
-    DAOError[DAO Error] --> ServiceError[Service Error]
-    ValidationError[Validation Error] --> ServiceError
-    AuthError[Auth Error] --> ServiceError
-    ServiceError --> AppError[AppError]
-    AppError --> Response[HTTP Response]
+    DaoError[DaoError] --> ApiError[ApiError]
+    AuthError[AuthError] --> ApiError
+    Anyhow[anyhow::Error] --> ApiError
+    Handler[Handler's own ApiError] --> ApiError
+    ApiError --> Response[HTTP Response]
 ```
 
-Each error variant maps to an HTTP status code and a consistent JSON envelope:
+Each variant maps to an HTTP status code and a flat JSON body:
 
 ```json
 {
-  "error": {
-    "code": "NOT_FOUND",
-    "message": "Site not found"
-  }
+  "error": "not_found",
+  "message": "Site not found"
 }
 ```
 
-Error wrapping preserves context at each layer:
+| Variant | Status | `error` |
+|---------|--------|---------|
+| `BadRequest` | 400 | `bad_request` |
+| `Unauthorized` | 401 | `unauthorized` |
+| `Forbidden` | 403 | `forbidden` |
+| `NotFound` | 404 | `not_found` |
+| `Conflict` | 409 | `conflict` |
+| `Validation` | 422 | `validation` |
+| `Internal` | 500 | `internal` |
+| `Unavailable` | 503 | `unavailable` |
 
-```rust
-// DAO layer
-MongoError(#[from] mongodb::error::Error),
-
-// Service layer
-self.site_dao.find_by_id(id).await
-    .map_err(|e| ServiceError::Database(format!("failed to find site {id}: {e}")))?
-
-// Handler layer -> automatic via IntoResponse
-```
+`From` conversions turn a `DaoError` (`NotFound` becomes 404, `DuplicateKey` 409, a MongoDB or BSON error 500), an `AuthError` (401, or 500 for a hashing error) and an `anyhow::Error` (500) into an `ApiError`, so a handler uses `?`. An `Internal` error is logged with its message, and the response says only `Internal server error`.
 
 ## Scaling Strategy
 
 ### Separate Tracker Server
 
-The tracker ingestion endpoint (`POST /api/event`) runs as a separate binary (`purestat-tracker`) that can be scaled independently. Event ingestion is write-heavy with minimal validation, so it benefits from dedicated resources and a separate scaling policy.
+Two binaries answer `POST /api/event`:
+
+- **The API** (`routes/event.rs`) runs the full pipeline: it drops bots, finds the site by its domain, computes the visitor hash, looks up the location, tracks the session in Redis, buffers the event for ClickHouse and counts the org's pageviews. Its rate limit is the tracker group's.
+- **`purestat-tracker`** (`crates/tracker`) runs a smaller one: it computes the visitor hash and buffers the event, but it resolves no site (`site_id` is written as `0`), looks up no location, tracks no session and has no rate limit.
+
+So the events that the dashboard counts are those the API ingests. The reverse proxy decides which binary receives the endpoint: `Caddyfile.prod` sends all of `/api/*`, the event included, to the API. Scaling ingestion is scaling the API, until the tracker binary runs the same pipeline.
 
 ### ClickHouse Sharding
 
-ClickHouse tables are partitioned by month and ordered by `(site_id, date, visitor_hash, session_id, timestamp)`. For horizontal scaling:
+ClickHouse tables are partitioned by month. `events` is ordered by `(site_id, date, visitor_hash, session_id, timestamp)` and `sessions` by `(site_id, date, visitor_hash, session_id)` (`scripts/clickhouse-init.sql`). For horizontal scaling:
 
 - Use ClickHouse's `Distributed` table engine to shard across multiple nodes.
 - Shard key: `site_id` to keep all events for a site on the same shard.
 - Replicate with `ReplicatedMergeTree` for high availability.
 
-### Redis Caching
+### Redis
 
-Redis serves two purposes:
+Redis caches no stats: every dashboard and realtime number is a ClickHouse query. It holds four kinds of short-lived state, which every API replica shares:
 
-1. **Rate limiting** -- Sliding window counters per IP.
-2. **Cache** -- Frequently-queried stats (realtime visitor counts, cached dashboard aggregations) with short TTLs.
+1. **Daily salt** -- `purestat:salt:<date>`, the random key of the visitor hash, set once per day and kept for `PURESTAT__PRIVACY__SALT_TTL_HOURS`.
+2. **Sessions** -- the open visit of each visitor (`purestat:s:*`, `purestat:vs:*`), until the session sweeper writes it to ClickHouse.
+3. **Rate limiting** -- sliding-window counters per client address (`purestat:rl:*`), under a keyed hash of the address.
+4. **OAuth flow** -- the state of a sign-in in progress (`purestat:oauth:*`).
 
 ### MongoDB Scaling
 
@@ -188,8 +199,6 @@ graph TB
     subgraph "Application Tier"
         API1[API Server 1]
         API2[API Server N]
-        TR1[Tracker Server 1]
-        TR2[Tracker Server N]
     end
 
     subgraph "Data Tier"
@@ -200,11 +209,10 @@ graph TB
 
     LB --> API1
     LB --> API2
-    LB --> TR1
-    LB --> TR2
     API1 --> Mongo
     API1 --> CH
     API1 --> Redis
-    TR1 --> CH
-    TR1 --> Redis
+    API2 --> Mongo
+    API2 --> CH
+    API2 --> Redis
 ```
