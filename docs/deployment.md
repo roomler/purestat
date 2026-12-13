@@ -17,20 +17,24 @@
 docker-compose up -d
 ```
 
-This starts:
-- **MongoDB 7** on port `27017`
-- **ClickHouse 24** on ports `8123` (HTTP) and `9000` (native)
-- **Redis 7** on port `6379`
+This starts, on these ports of the host (`docker-compose.yml`):
+- **MongoDB 7** on port `27020` (the container's `27017`)
+- **ClickHouse 24** on ports `8123` (HTTP) and `9900` (native, the container's `9000`)
+- **Redis 7** on port `6380` (the container's `6379`)
+
+The API's defaults and `.env.example` point at these ports.
 
 ClickHouse must be **24.10 or newer**: [funnels](funnels.md#requirements) use a `windowFunnel` mode that older versions refuse. The `clickhouse/clickhouse-server:24` image is 24.10.2.80; a host with an older image cached under that tag needs a fresh pull.
 
 ### 2. Run the backend
 
 ```bash
-cargo run
+cp .env.example .env
+echo "PURESTAT__JWT__SECRET=$(openssl rand -hex 32)" >> .env
+cargo run -p purestat-api
 ```
 
-The API server starts on `http://localhost:3000` by default.
+The workspace has two binaries, so plain `cargo run` cannot tell which to run. The API refuses to start without a JWT secret of its own (see [Auth](#auth)), and it starts on `http://localhost:3000` by default. The separate tracker server is `cargo run -p purestat-tracker`.
 
 ### 3. Run the frontend
 
@@ -115,18 +119,17 @@ docker-compose -f docker-compose.prod.yml up -d
 The `Caddyfile.prod` configures:
 
 - Automatic TLS certificate provisioning via Let's Encrypt.
-- Reverse proxy for the API (`/api/*`) to the API server.
-- Reverse proxy for the tracker (`/js/*`, `POST /api/event`) to the tracker server.
-- Static file serving for the Vue SPA with HTML5 history mode fallback.
+- Reverse proxy for all of `/api/*` to the API server, `POST /api/event` included: the API ingests the tracker's events.
+- Reverse proxy for `/js/*` to the tracker server, with `Cache-Control: public, max-age=300`.
+- Static file serving for the Vue SPA with HTML5 history mode fallback: `immutable` caching for the hashed `/assets/*`, `no-cache` for every page.
 - Gzip compression.
-- Security headers (HSTS, X-Content-Type-Options, X-Frame-Options).
 
-Update the domain in `Caddyfile.prod` before deploying:
+It sets no security headers of its own (no HSTS, `X-Content-Type-Options` or `X-Frame-Options`).
 
-```
-purestat.ai {
-    # ...
-}
+The site's address is the `DOMAIN` environment variable, `purestat.ai` when it is unset. Set it for `docker-compose.prod.yml` before deploying:
+
+```bash
+echo "DOMAIN=analytics.example.com" >> .env
 ```
 
 ### SSL/TLS
@@ -142,28 +145,36 @@ No manual certificate management is needed. Ensure port 80 and 443 are open and 
 
 ## Environment Variables
 
-All configuration is done via environment variables using the `PURESTAT__SECTION__KEY` format (double underscore separators).
+All configuration is done via environment variables using the `PURESTAT__SECTION__KEY` format (double underscore separators), read by `Settings::load` in `crates/config/src/settings.rs`. The API and the tracker first read a `.env` file in the working directory into the environment. The defaults below are the code's, made for the local `docker-compose.yml`.
 
 ### Server
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PURESTAT__SERVER__HOST` | `0.0.0.0` | Bind address |
-| `PURESTAT__SERVER__PORT` | `3000` | API server port |
-| `PURESTAT__SERVER__TRACKER_PORT` | `3001` | Tracker server port |
-| `PURESTAT__SERVER__CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed CORS origins |
+| `PURESTAT__APP__HOST` | `0.0.0.0` | API server bind address |
+| `PURESTAT__APP__PORT` | `3000` | API server port |
+| `PURESTAT__TRACKER__HOST` | `0.0.0.0` | Tracker server bind address |
+| `PURESTAT__TRACKER__PORT` | `3001` | Tracker server port |
+| `PURESTAT__TRACKER__BATCH_SIZE` | `100` | Events buffered before a write to ClickHouse |
+| `PURESTAT__TRACKER__FLUSH_INTERVAL_MS` | `5000` | Interval of the timer that writes the buffer |
+
+The API's `PURESTAT__APP__FRONTEND_URL` is described under [OAuth](#oauth). There is no CORS setting: both servers allow any origin.
 
 ### Database
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PURESTAT__DATABASE__MONGODB_URI` | `mongodb://localhost:27017` | MongoDB connection string |
-| `PURESTAT__DATABASE__MONGODB_NAME` | `purestat` | MongoDB database name |
-| `PURESTAT__DATABASE__CLICKHOUSE_URL` | `http://localhost:8123` | ClickHouse HTTP URL |
-| `PURESTAT__DATABASE__CLICKHOUSE_DB` | `purestat` | ClickHouse database name |
-| `PURESTAT__DATABASE__CLICKHOUSE_USER` | `default` | ClickHouse username |
-| `PURESTAT__DATABASE__CLICKHOUSE_PASSWORD` | (empty) | ClickHouse password |
-| `PURESTAT__DATABASE__REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
+| `PURESTAT__DATABASE__URL` | `mongodb://purestat:PureStat_5ecretPa55@localhost:27020/purestat?authSource=admin` | MongoDB connection string |
+| `PURESTAT__DATABASE__NAME` | `purestat` | MongoDB database name |
+| `PURESTAT__DATABASE__MAX_POOL_SIZE` | (driver's) | MongoDB connection pool, largest |
+| `PURESTAT__DATABASE__MIN_POOL_SIZE` | (driver's) | MongoDB connection pool, smallest |
+| `PURESTAT__CLICKHOUSE__URL` | `http://localhost:8123` | ClickHouse HTTP URL |
+| `PURESTAT__CLICKHOUSE__DATABASE` | `purestat` | ClickHouse database name |
+| `PURESTAT__CLICKHOUSE__USER` | `purestat` | ClickHouse username |
+| `PURESTAT__CLICKHOUSE__PASSWORD` | `purestat_ch_pass` | ClickHouse password |
+| `PURESTAT__REDIS__URL` | `redis://localhost:6380` | Redis connection URL |
+
+The default passwords are those of the local `docker-compose.yml`, and are public: set your own anywhere else.
 
 ### Auth
 
@@ -178,7 +189,17 @@ Anyone who knows the JWT secret can sign in as any user, so the API **refuses to
 
 The session cookies (`access_token`, `refresh_token`) are `HttpOnly` and `SameSite=Lax`, and `Secure` when `PURESTAT__APP__FRONTEND_URL` is an `https` address (see [OAuth](#oauth)).
 
-The visitor-hash salt needs no setting: the API generates a random one per day and keeps it in Redis (`PURESTAT__PRIVACY__SALT_TTL_HOURS`, default `48`).
+The visitor-hash salt needs no setting: the API generates a random one per day and keeps it in Redis (`PURESTAT__PRIVACY__SALT_TTL_HOURS`, default `48`). A visit ends after `PURESTAT__PRIVACY__SESSION_TIMEOUT_MINUTES` (default `30`) without an event.
+
+### Email and geolocation
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PURESTAT__EMAIL__API_KEY` | (empty) | SendGrid API key. Empty, the API sends no email |
+| `PURESTAT__EMAIL__FROM_EMAIL` | `noreply@purestat.app` | The sender's address |
+| `PURESTAT__EMAIL__FROM_NAME` | `PureStat` | The sender's name |
+| `PURESTAT__EMAIL__ACTIVATION_TOKEN_TTL_MINUTES` | `5` | How long an activation code lasts |
+| `PURESTAT__GEO__GEOIP_DB_PATH` | `/data/geoip/GeoLite2-City.mmdb` | The MaxMind GeoLite2 City database; `scripts/geoip-download.sh` fetches it |
 
 ### OAuth
 
@@ -255,7 +276,7 @@ If every client seems to share one address, all of them share one limit. Check t
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RUST_LOG` | `info` | Log level filter (trace, debug, info, warn, error) |
+| `RUST_LOG` | `purestat_api=debug,tower_http=debug` (the tracker: `purestat_tracker=debug,tower_http=debug`) | Log filter, in `tracing_subscriber`'s `EnvFilter` syntax |
 
 ## Monitoring
 
@@ -267,11 +288,11 @@ The API server exposes a health endpoint:
 GET /api/health
 ```
 
-Returns `200 OK` with connectivity status for MongoDB, ClickHouse, and Redis. Use this for Docker health checks and load balancer probes.
+Returns `200 OK` with `{"status": "ok", "version": "<crate version>"}`. It checks no database: it says the API process answers, not that MongoDB, ClickHouse or Redis do. The tracker server answers `GET /health` with `{"status": "ok"}`, which checks no database either. Use these for Docker health checks and load balancer probes.
 
 ### Logging
 
-Purestat uses `tracing` with structured JSON logging in production. Configure the log level via `RUST_LOG`:
+Purestat uses `tracing`, with `tracing_subscriber`'s plain text format (not JSON) on standard output, in production as in development. Unset, `RUST_LOG` is debug for the server's own crate and for `tower_http`, which logs every request. Configure the log level via `RUST_LOG`:
 
 ```bash
 # Show all info and above
@@ -361,7 +382,9 @@ Without it, deleting a site answers `503` and keeps the site.
 
 This is how purestat.ai itself runs. A self-hosted install needs none of it.
 
-Deployment configuration lives in the private sibling repo `roomler/purestat-deploy`: Kustomize manifests under `k8s/base/` + `k8s/overlays/prod/`. One pod on `k8s-worker-2`, NodePort 30050 (HTTP → Caddy → api:3000 + tracker:3001 + the UI's static files).
+Deployment configuration lives in the private sibling repo `roomler/purestat-deploy`: Kustomize manifests under `k8s/base/` + `k8s/overlays/prod/`. One pod, on one worker node, behind a NodePort (HTTP → Caddy → api:3000 + tracker:3001 + the UI's static files).
+
+The concrete names of the cluster (its nodes, zones and NodePort, the registry's host, the other applications it runs) are kept out of this public repository, in the operator's notes. Below, `<registry>` stands for the registry's host.
 
 Two custom images:
 - `purestat-backend` runs the api, the tracker and the geoip cronjob.
@@ -371,7 +394,7 @@ Two custom images:
 - A merge that changes a `newTag` on `main` *is* the production roll, within seconds.
 - Self-heal reverts a manual `kubectl` edit, so change git instead.
 
-**Image registry.** `registry.roomler.ai` is self-hosted with basic auth, and the build host is logged in. The pull secret is `regcred`. The weekly retention keeps 2 tags per repo, so push exactly one new tag per release; the previous one stays available for rollback.
+**Image registry.** `<registry>` is self-hosted with basic auth, and the build host is logged in. The pull secret is `regcred`. The weekly retention keeps 2 tags per repo, so push exactly one new tag per release; the previous one stays available for rollback.
 
 **Secrets.** `purestat-secret`, `clickhouse-secret`, `mongodb-secret` and `clickhouse-app-user` are Bitnami SealedSecrets under `k8s/base/sealed/`. Seal with `kubeseal --format yaml < secret.yaml` on a host with cluster access, and never commit the plain Secret.
 
@@ -392,17 +415,18 @@ git fetch --tags
 rm -rf /tmp/purestat-vX.Y.Z && mkdir /tmp/purestat-vX.Y.Z
 git -c core.autocrlf=false archive vX.Y.Z | tar -x -C /tmp/purestat-vX.Y.Z
 cd /tmp/purestat-vX.Y.Z
-docker build -f Dockerfile        -t registry.roomler.ai/purestat-backend:build-vX.Y.Z .
-docker build -f Dockerfile.ui.k8s -t registry.roomler.ai/purestat-ui:build-vX.Y.Z .
+REGISTRY=<registry>   # the registry's host, from the operator's notes
+docker build -f Dockerfile        -t $REGISTRY/purestat-backend:build-vX.Y.Z .
+docker build -f Dockerfile.ui.k8s -t $REGISTRY/purestat-ui:build-vX.Y.Z .
 
 # 3. Test the IMAGE, not just the source:
 #    docker compose up -d mongo clickhouse redis, run the image on that network,
 #    then run the integration suite against it (API_URL=...).
 
 # 4. Push one tag per changed image.
-TAG=v$(date -u +%Y%m%d)-$(docker images -q registry.roomler.ai/purestat-backend:build-vX.Y.Z | head -c 12)
-docker tag registry.roomler.ai/purestat-backend:build-vX.Y.Z registry.roomler.ai/purestat-backend:$TAG
-docker push registry.roomler.ai/purestat-backend:$TAG
+TAG=v$(date -u +%Y%m%d)-$(docker images -q $REGISTRY/purestat-backend:build-vX.Y.Z | head -c 12)
+docker tag $REGISTRY/purestat-backend:build-vX.Y.Z $REGISTRY/purestat-backend:$TAG
+docker push $REGISTRY/purestat-backend:$TAG
 
 # 5. Roll: open a PR on purestat-deploy that changes newTag in
 #    k8s/overlays/prod/kustomization.yaml. Merging it is the deploy.
@@ -417,19 +441,21 @@ docker push registry.roomler.ai/purestat-backend:$TAG
 
 ### K8s deployment placement
 
-Cluster has three zones via `topology.kubernetes.io/zone`: `mars`,
-`zeus`, `jupiter` (one master + one worker VM per bare-metal host).
-Apps are split by tier (added 2026-05-01 after a mars-host overload
-incident):
+Cluster has three zones via `topology.kubernetes.io/zone` (one master
+and one worker VM per bare-metal host). Apps are split by tier (added
+2026-05-01 after one host was overloaded):
 
-  - `tier=high-performance` (zeus + jupiter workers): this app, plus
-    roomler / roomler-ai / oxmux / lgr / purestat / tickytack / clawui
-    (when migrated to K8s).
-  - `tier=utility` (mars worker): bauleiter, regal, monitoring stack,
-    docker registry, image builds.
+  - `tier=high-performance` (the workers of two zones): this app, and
+    most of the other applications on the cluster.
+  - `tier=utility` (the worker of the third zone): two other
+    applications, the monitoring stack, the docker registry and image
+    builds.
+
+Which zone holds which tier, and which applications share the cluster,
+is in the operator's notes.
 
 Enforced via a Kustomize patch in `purestat-deploy/k8s/overlays/prod/
 kustomization.yaml` that puts a required `nodeAffinity` on every
 Deployment + StatefulSet. Hostname pins in `base/` are retained where
 the StatefulSet PVC uses node-local storage; the tier requirement is
-an *additional* constraint — both must match.
+an *additional* constraint, and both must match.
